@@ -133,8 +133,6 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     // The constants folded by the previous runtime (e.g. the packed weights)
     // are only reused by the new subgraph's constant folding while that
     // runtime is alive, so keep it until the new subgraph is optimized.
-    // Rebuilds happen at runtime, e.g. when an MoE node switches between
-    // bucketing tokens on the host and gathering weights.
     std::unique_ptr<ynn_runtime, decltype(&ynn_delete_runtime)> old_runtime(
         runtime_, ynn_delete_runtime);
     runtime_ = nullptr;
@@ -156,9 +154,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         num_extra_external_inputs += 2;
       } else if (node.composite_op_type == CompositeOpType::kSdpa) {
         num_extra_external_inputs += 4;
-      } else if (node.composite_op_type == CompositeOpType::kMoe &&
-                 ShouldDispatchMoeOnHost(context, node, input_tensor_indices_,
-                                         options_)) {
+      } else if (node.composite_op_type == CompositeOpType::kMoe) {
         num_extra_external_inputs += kNumMoeDispatchExternalValues;
       }
     }
@@ -338,14 +334,51 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         TF_LITE_ENSURE_STATUS(DefineDequantizeNode(context, subgraph_,
                                                    tensor_to_value_id_, node));
       } else if (node.composite_op_type == CompositeOpType::kMoe) {
-        MoeDispatch* dispatch = nullptr;
-        if (ShouldDispatchMoeOnHost(context, node, input_tensor_indices_,
-                                    options_)) {
-          dispatch = &moe_dispatches_.emplace_back();
+        MoeDispatch& dispatch = moe_dispatches_.emplace_back();
+        for (size_t k = 0; k < 3 && k < node.inputs.size(); ++k) {
+          const int candidate = node.inputs[k];
+          if (std::find(input_tensor_indices_.begin(),
+                        input_tensor_indices_.end(),
+                        candidate) != input_tensor_indices_.end()) {
+            dispatch.batch_dim_input_tensor_index = candidate;
+            break;
+          }
         }
         TF_LITE_ENSURE_STATUS(DefineMoeNode(context, subgraph_,
                                             tensor_to_value_id_,
                                             next_external_id, dispatch, node));
+        int data_tensor_idx = dispatch.expert_indices_tensor_index;
+        while (std::find(input_tensor_indices_.begin(),
+                         input_tensor_indices_.end(),
+                         data_tensor_idx) == input_tensor_indices_.end() &&
+               !tflite::IsConstantTensor(&context->tensors[data_tensor_idx])) {
+          auto producer_it = std::find_if(
+              nodes_info_.begin(), nodes_info_.end(),
+              [data_tensor_idx](const NodeInfo& n) {
+                return !n.outputs.empty() && n.outputs[0] == data_tensor_idx &&
+                       (n.builtin_code == kTfLiteBuiltinReshape ||
+                        n.builtin_code == kTfLiteBuiltinExpandDims) &&
+                       !n.inputs.empty();
+              });
+          if (producer_it == nodes_info_.end()) {
+            break;
+          }
+          const int next_idx = producer_it->inputs[0];
+          if (context->tensors[next_idx].type != kTfLiteInt32 ||
+              tflite::NumElements(&context->tensors[next_idx]) !=
+                  tflite::NumElements(&context->tensors[data_tensor_idx])) {
+            break;
+          }
+          data_tensor_idx = next_idx;
+        }
+        TF_LITE_ENSURE_MSG(
+            context,
+            std::find(input_tensor_indices_.begin(),
+                      input_tensor_indices_.end(),
+                      data_tensor_idx) != input_tensor_indices_.end() ||
+                tflite::IsConstantTensor(&context->tensors[data_tensor_idx]),
+            "MoE expert_indices must be a partition input or view of one");
+        dispatch.expert_indices_data_tensor_index = data_tensor_idx;
       } else {
         TF_LITE_ENSURE_MSG(context, false, "Unsupported op: %d",
                            node.builtin_code);
@@ -437,22 +470,30 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
     }
 
     if (!rebuild_required && !options_.static_shape) {
-      // Whether an MoE node buckets its tokens by expert depends on the
-      // number of tokens, so a resize can change the lowering a node should
-      // use. Not rebuilding would still be correct (both lowerings compute
-      // the same result); the rebuild is for performance. Only the number of
-      // bucketing nodes is compared, so one node switching on while another
-      // switches off is not detected.
-      size_t num_moe_dispatches = 0;
-      for (const auto& node_info : nodes_info_) {
-        if (node_info.composite_op_type == CompositeOpType::kMoe &&
-            ShouldDispatchMoeOnHost(context, node_info, input_tensor_indices_,
-                                    options_)) {
-          ++num_moe_dispatches;
+      // `DefineMoeNode` splits the flattened `[B * N, D_out]` output back to
+      // `[B, N, D_out]` with `B` fixed at subgraph build time, so a change in
+      // `B` requires a rebuild.
+      for (const MoeDispatch& dispatch : moe_dispatches_) {
+        if (dispatch.batch_dim_input_tensor_index >= 0) {
+          const TfLiteTensor& tensor =
+              context->tensors[dispatch.batch_dim_input_tensor_index];
+          if (tensor.dims->size > 0 &&
+              tensor.dims->data[0] != dispatch.batch_size) {
+            rebuild_required = true;
+            break;
+          }
+        } else {
+          for (size_t i = 0; i < input_tensor_indices_.size(); ++i) {
+            const TfLiteTensor& tensor =
+                context->tensors[input_tensor_indices_[i]];
+            if (tensor.dims->size > 0 &&
+                tensor.dims->data[0] != input_shapes_[i][0]) {
+              rebuild_required = true;
+              break;
+            }
+          }
+          if (rebuild_required) break;
         }
-      }
-      if (num_moe_dispatches != moe_dispatches_.size()) {
-        rebuild_required = true;
       }
     }
 
@@ -508,12 +549,6 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
   }
 
   TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) override {
-    bool reshape_required = false;
-    for (MoeDispatch& dispatch : moe_dispatches_) {
-      TF_LITE_ENSURE_STATUS(
-          SetupMoeDispatch(context, runtime_, dispatch, &reshape_required));
-    }
-
     if (!dummy_inputs_.empty()) {
       // Set shape for dummy inputs based on param_tensor data at each
       // invocation.
@@ -547,14 +582,7 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
         TF_LITE_ENSURE_YNN_STATUS(ynn_set_external_value_shape(
             runtime_, dummy.dummy_val_id, dummy.rank, dims));
       }
-      reshape_required = true;
-    }
-    if (reshape_required) {
       TF_LITE_ENSURE_YNN_STATUS(ynn_reshape_runtime(runtime_));
-    }
-
-    for (MoeDispatch& dispatch : moe_dispatches_) {
-      TF_LITE_ENSURE_STATUS(SetMoeDispatchData(context, runtime_, dispatch));
     }
 
     // Set input buffers.
@@ -562,6 +590,10 @@ class YNNPackDelegateKernel : public SimpleDelegateKernelInterface {
       TfLiteTensor& tensor = context->tensors[input.tensor_index];
       TF_LITE_ENSURE_YNN_STATUS(
           ynn_set_external_value_data(runtime_, input.val_id, tensor.data.raw));
+    }
+
+    for (MoeDispatch& dispatch : moe_dispatches_) {
+      TF_LITE_ENSURE_STATUS(SetupMoeDispatch(context, runtime_, dispatch));
     }
 
     // Set output buffers.
@@ -684,7 +716,72 @@ class YNNPackDelegate : public SimpleDelegateInterface {
       return IsSdpaSupported(registration, node, context, options_) ==
              kTfLiteOk;
     } else if (IsMoe(registration, node)) {
-      return IsMoeSupported(registration, node, context) == kTfLiteOk;
+      return IsMoeSupported(registration, node, context, options_) ==
+                 kTfLiteOk &&
+             CanReadMoeExpertIndicesOnHost(node, context);
+    }
+    return false;
+  }
+
+  // `SetupMoeDispatch` reads `expert_indices` on the host before invoking the
+  // YNNPACK runtime. Verify that `expert_indices` (after tracing backwards
+  // through any delegated `RESHAPE` / `EXPAND_DIMS` views) is either constant,
+  // a subgraph input, or produced by an op not delegated to YNNPACK so TFLite
+  // allocates and populates its buffer before this partition's `Eval()`.
+  bool CanReadMoeExpertIndicesOnHost(const TfLiteNode* moe_node,
+                                     TfLiteContext* context) const {
+    if (moe_node == nullptr || moe_node->inputs == nullptr ||
+        moe_node->inputs->size <= 2) {
+      return false;
+    }
+    int cur_idx = moe_node->inputs->data[2];
+    if (cur_idx < 0 || cur_idx >= context->tensors_size) {
+      return false;
+    }
+    const auto* subgraph =
+        reinterpret_cast<const tflite::Subgraph*>(context->impl_);
+    if (subgraph == nullptr) {
+      return true;
+    }
+    const std::vector<int>& plan = subgraph->execution_plan();
+    for (size_t hop = 0; hop <= plan.size(); ++hop) {
+      if (tflite::IsConstantTensor(&context->tensors[cur_idx])) {
+        return true;
+      }
+      const TfLiteNode* prod_node = nullptr;
+      const TfLiteRegistration* prod_reg = nullptr;
+      for (int node_index : plan) {
+        const auto* nr = subgraph->node_and_registration(node_index);
+        if (nr == nullptr || nr->first.outputs == nullptr) continue;
+        for (int o = 0; o < nr->first.outputs->size; ++o) {
+          if (nr->first.outputs->data[o] == cur_idx) {
+            prod_node = &nr->first;
+            prod_reg = &nr->second;
+            break;
+          }
+        }
+        if (prod_node != nullptr) break;
+      }
+      if (prod_node == nullptr || prod_reg == nullptr) {
+        return true;
+      }
+      if (!IsNodeSupportedByDelegate(prod_reg, prod_node, context)) {
+        return true;
+      }
+      if ((prod_reg->builtin_code == kTfLiteBuiltinReshape ||
+           prod_reg->builtin_code == kTfLiteBuiltinExpandDims) &&
+          prod_node->inputs != nullptr && prod_node->inputs->size >= 1) {
+        const int next_idx = prod_node->inputs->data[0];
+        if (next_idx < 0 || next_idx >= context->tensors_size ||
+            context->tensors[next_idx].type != kTfLiteInt32 ||
+            tflite::NumElements(&context->tensors[next_idx]) !=
+                tflite::NumElements(&context->tensors[cur_idx])) {
+          return false;
+        }
+        cur_idx = next_idx;
+        continue;
+      }
+      return false;
     }
     return false;
   }
@@ -780,7 +877,6 @@ TfLiteYNNPackDelegateOptions TfLiteYNNPackDelegateOptionsDefault() {
   options.consistent_arithmetic = false;
   options.no_excess_precision = false;
   options.enable_blockwise_quantization = false;
-  options.dispatch_moe_on_host = false;
   options.sdpa_dot_type = kTfLiteNoType;
   return options;
 }
