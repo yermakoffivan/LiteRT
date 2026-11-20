@@ -63,6 +63,8 @@
 #include "litert/vendors/nvidia/compiler/weight_holder_calibration.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
 #include "litert/vendors/nvidia/cuda_vmm.h"
+#include "litert/vendors/nvidia/decode_slots.h"
+#include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "NvInferRuntime.h"
 #include "NvInferVersion.h"
@@ -85,7 +87,7 @@ using litert::Expected;
 
 constexpr char kPluginManufacturer[] = "NVIDIA";
 constexpr char kPluginSocModel[] = "tensorrt-rtx";
-constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 29;
+constexpr uint32_t kNvidiaCompilerCacheSchemaVersion = 30;
 
 enum class PartitionPolicy {
   kDefault,
@@ -617,6 +619,22 @@ std::string BuildCompilerSdkVersion() {
     configuration += value == nullptr ? "<unset>" : value;
     configuration += '\n';
   }
+  // Switches of behaviour that is off by default: in the key only when set,
+  // so that the engines built without them keep their keys.
+  constexpr const char* kSwitchEnvironmentVariables[] = {
+      "LITERT_NVIDIA_MEGAKERNEL",
+      "LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION",
+      // The batched decode engines built beside each decode engine.
+      "LITERT_NVIDIA_DISPATCH_SLOTS",
+  };
+  for (const char* name : kSwitchEnvironmentVariables) {
+    if (const char* value = std::getenv(name); value != nullptr) {
+      configuration += name;
+      configuration += '=';
+      configuration += value;
+      configuration += '\n';
+    }
+  }
 
   int device = -1;
   cudaDeviceProp properties{};
@@ -955,6 +973,19 @@ Expected<litert::nvidia::TensorRtAotFileIdentity> PersistArtifactFile(
   return *identity;
 }
 
+// The AOT artifact's path for a bytecode, by its size and fingerprint.
+std::string AotArtifactPath(const std::string& canonical_dir,
+                            const std::vector<uint8_t>& bytecode) {
+  const auto fingerprint = litert::nvidia::FingerprintTensorRtAotArtifact(
+      bytecode.data(), bytecode.size());
+  const std::string filename =
+      "tensorrt_aot_v" +
+      std::to_string(litert::nvidia::kTensorRtAotLocatorVersion) + "_" +
+      std::to_string(bytecode.size()) + "_" + Hex64(fingerprint.low) +
+      Hex64(fingerprint.high) + ".bin";
+  return litert::internal::Join({canonical_dir, filename});
+}
+
 Expected<std::pair<size_t, size_t>> PersistAotArtifact(
     const std::string& canonical_dir, std::vector<uint8_t>& bytecode,
     size_t ordinal, size_t artifact_count) {
@@ -964,12 +995,7 @@ Expected<std::pair<size_t, size_t>> PersistAotArtifact(
   }
   const auto fingerprint = litert::nvidia::FingerprintTensorRtAotArtifact(
       bytecode.data(), bytecode.size());
-  const std::string filename =
-      "tensorrt_aot_v" +
-      std::to_string(litert::nvidia::kTensorRtAotLocatorVersion) + "_" +
-      std::to_string(bytecode.size()) + "_" + Hex64(fingerprint.low) +
-      Hex64(fingerprint.high) + ".bin";
-  const std::string path = litert::internal::Join({canonical_dir, filename});
+  const std::string path = AotArtifactPath(canonical_dir, bytecode);
   LITERT_ASSIGN_OR_RETURN(
       auto file_identity,
       PersistArtifactFile(path, bytecode.data(), bytecode.size()));
@@ -1778,6 +1804,22 @@ LiteRtStatus LiteRtCompilerPluginPartition(LiteRtCompilerPlugin compiler_plugin,
                num_graph_ops, min_subgraph_ops, max_subgraph_ops);
     return kLiteRtStatusOk;
   }
+  // Experimental, only with LITERT_NVIDIA_MEGAKERNEL set: the decode
+  // signature of a Gemma 4 mixture-of-experts export whole, as one partition
+  // that compiles to one megakernel program (experimental/megakernel).
+  if (litert::nvidia::MegakernelRequested() &&
+      litert::nvidia::IsMegakernelBody(graph, std::string(subgraph->Name()))) {
+    for (const auto& op : graph.Ops()) {
+      LITERT_RETURN_IF_ERROR(
+          compiler_plugin->ctx->push_op(selected_ops, op.Get(), 0));
+    }
+    litert::nvidia::RememberMegakernelBody(graph);
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX megakernel: selected the %zu ops of "
+               "signature decode as one program",
+               num_graph_ops);
+    return kLiteRtStatusOk;
+  }
   const PartitionPolicy policy = GetPartitionPolicy();
   int total_ops = 0;
   int selected_op_count = 0;
@@ -1897,6 +1939,58 @@ std::unique_ptr<litert::nvidia::TensorRtWeightStoreBuilder> CreateWeightStore(
 // Describes, for the bytecode, the weight store of a plan from the holders
 // the plan was built with and where calibration found them. The description
 // borrows the private runs of `entry`.
+void DescribeWeightStore(
+    const litert::nvidia::TensorRtWeightStoreBuilder& store,
+    const std::vector<litert::nvidia::TensorRtWeightHolderBuildData>& holders,
+    litert::nvidia::TensorRtWeightHolderCalibration calibration,
+    PendingBundleEntry& entry);
+
+// Writes each batched decode engine of a decode partition (slot_network.h)
+// as a shard of its own at `<decode artifact>.slots<n>`, with the weight store
+// of its own plan: the dispatch maps the same segments as the decode
+// engine's.
+Expected<void> PersistSlotPlans(
+    const std::string& decode_artifact, const std::string& function_name,
+    const litert::nvidia::TensorRtBuildResult& engine,
+    const litert::nvidia::TensorRtWeightStoreBuilder& store,
+    const std::vector<litert::nvidia::TensorRtSharedWeight>& weights) {
+  if (engine.weight_holders.empty() || !engine.refit_weights.empty()) {
+    LITERT_LOG(LITERT_WARNING,
+               "NVIDIA TensorRT-RTX keeps no batched decode engine of %s: "
+               "only a weight-store plan without refit weights is supported",
+               function_name.c_str());
+    return {};
+  }
+  for (const auto& plan : engine.slot_plans) {
+    PendingBundleEntry pending;
+    pending.function_name =
+        function_name + "_slots" + std::to_string(plan.slots);
+    pending.input_names = plan.input_names;
+    pending.output_names = plan.output_names;
+    pending.engine = plan.engine;
+    LITERT_ASSIGN_OR_RETURN(auto calibration,
+                            litert::nvidia::CalibrateTensorRtWeightHolders(
+                                pending.engine.data(), pending.engine.size(),
+                                engine.weight_holders, store.granule()));
+    DescribeWeightStore(store, engine.weight_holders, std::move(calibration),
+                        pending);
+    litert::nvidia::TensorRtLlmHead head;
+    litert::nvidia::TensorRtStepFeed feed;
+    LITERT_ASSIGN_OR_RETURN(auto shard,
+                            litert::nvidia::PackTensorRtSharedWeightShard(
+                                weights, pending.View(head, feed)));
+    const std::string path =
+        litert::nvidia::SlotArtifactPath(decode_artifact, plan.slots);
+    LITERT_RETURN_IF_ERROR(
+        PersistArtifactFile(path, shard.data(), shard.size()));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX persisted the batched decode engine of %d "
+               "slots: artifact_bytes=%zu path=%s",
+               plan.slots, shard.size(), path.c_str());
+  }
+  return {};
+}
+
 void DescribeWeightStore(
     const litert::nvidia::TensorRtWeightStoreBuilder& builder,
     const std::vector<litert::nvidia::TensorRtWeightHolderBuildData>& holders,
@@ -2086,7 +2180,11 @@ LiteRtStatus LiteRtCompilerPluginCompile(
       }
     }
     memory_profiler.Log("partition_build_begin", function_name.c_str());
-    auto engine_or = litert::nvidia::BuildTensorRtEngine(
+    // BuildMegakernelEngine only for a partition the megakernel's switch
+    // selected whole (experimental/megakernel).
+    auto engine_or = (litert::nvidia::IsMegakernelPartition(subgraph)
+                          ? litert::nvidia::BuildMegakernelEngine
+                          : litert::nvidia::BuildTensorRtEngine)(
         subgraph, read_only_inputs[i], plugin_weight_store.get(),
         shared_inputs[i]);
     if (!engine_or) {
@@ -2188,6 +2286,14 @@ LiteRtStatus LiteRtCompilerPluginCompile(
             litert::nvidia::PackTensorRtSharedWeightShard(
                 weight_store.weights(), pending.View(head, feed)));
         memory_profiler.Log("aot_shard_pack_end", function_name.c_str());
+        // The batched decode engines go beside the decode engine's artifact,
+        // where the dispatch looks for them (`<artifact>.slots<n>`).
+        if (!engine.slot_plans.empty()) {
+          LITERT_RETURN_IF_ERROR(PersistSlotPlans(
+              AotArtifactPath(canonical_aot_cache_dir, packed_shard),
+              function_name, engine, *plugin_weight_store,
+              weight_store.weights()));
+        }
         LITERT_ASSIGN_OR_RETURN(
             auto persisted,
             PersistAotArtifact(canonical_aot_cache_dir, packed_shard, i,

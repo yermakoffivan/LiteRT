@@ -54,24 +54,32 @@
 #include "litert/vendors/nvidia/compiler/cache_update_plugin.h"
 #include "litert/vendors/nvidia/compiler/decode_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/gated_delta_plugin.h"
+#include "litert/vendors/nvidia/compiler/general_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/int8_cache_write_plugin.h"
 #include "litert/vendors/nvidia/compiler/moe_plugin.h"
 #include "litert/vendors/nvidia/compiler/qkv_norm_rope_plugin.h"
+#include "litert/vendors/nvidia/compiler/qsa_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_attention_plugin.h"
 #include "litert/vendors/nvidia/compiler/quant_linear_plugin.h"
+#include "litert/vendors/nvidia/compiler/slot_network.h"
 #include "litert/vendors/nvidia/compiler/subbyte_gemv_plugin.h"
 #include "litert/vendors/nvidia/compiler/tensorrt_rtx_plugin_compat.h"
 #include "litert/vendors/nvidia/compiler/weight_store_builder.h"
+#include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.h"
+#include "litert/vendors/nvidia/experimental/megakernel/megakernel_plugin.h"
 #include "litert/vendors/nvidia/memory_profile.h"
 #include "litert/vendors/nvidia/tensorrt_logger.h"
 #include "NvInfer.h"
 #include "litert/vendors/nvidia/trtllm/decode_attention.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta.h"
 #include "litert/vendors/nvidia/trtllm/gated_delta_net.h"
+#include "litert/vendors/nvidia/trtllm/general_attention.h"
 #include "litert/vendors/nvidia/trtllm/global_attention.h"
 #include "litert/vendors/nvidia/trtllm/int2_gemv.h"
 #include "litert/vendors/nvidia/trtllm/int4_block_gemv.h"
 #include "litert/vendors/nvidia/trtllm/qkv_norm_rope.h"
+#include "litert/vendors/nvidia/trtllm/qsa_indexer.h"
+#include "litert/vendors/nvidia/trtllm/qsa_sparse_attention.h"
 #include "litert/vendors/nvidia/trtllm/quant_linear.h"
 #include "litert/vendors/nvidia/trtllm/subbyte_gemm.h"
 #include "litert/vendors/nvidia/trtllm/tiled_attention.h"
@@ -1518,6 +1526,366 @@ std::optional<QuantFusedSdpa> ParseQuantFusedSdpa(const Op& op) {
   return QuantFusedSdpa{*caches, q_quant->scale, rows, tokens, update_cache};
 }
 
+// The composites over KV caches in the forms the quantized attention plugin
+// does not take (general_attention_plugin.h): float or INT8 queries, bool or
+// additive float masks, a scale and a soft cap, head depths other than 256,
+// packed INT4 caches in odml.fused_sdpa_cache_update, float or re-scaled
+// keys and values into INT8, INT4 and UINT8 caches, and UINT8 caches. Off
+// unless LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION=1: models whose composites
+// the specialized kernels or the decompositions run today build the same
+// engines without it. Like those kernels, the plugin takes the float tensors
+// behind the graphs' QUANTIZE ops, so it needs 16-bit activations.
+bool GeneralAttentionEnabled() {
+  const char* value = std::getenv("LITERT_NVIDIA_TENSORRT_GENERAL_ATTENTION");
+  return value != nullptr && std::strcmp(value, "1") == 0 &&
+         QuantAttentionEnabled();
+}
+
+// A cache tensor of the general forms: INT8 or INT4 with a zero point of 0,
+// or UINT8 with 128, quantized per tensor.
+struct GeneralCacheType {
+  int32_t type = 0;  // LiteRtNvidiaGeneralType
+  float scale = 0.0f;
+};
+
+std::optional<GeneralCacheType> ParseGeneralCacheType(const Tensor& tensor) {
+  const auto type = tensor.ElementType();
+  if (tensor.QTypeId() != kLiteRtQuantizationPerTensor) {
+    return std::nullopt;
+  }
+  const auto q = tensor.PerTensorQuantization();
+  if (!std::isfinite(q.scale) || q.scale <= 0.0f) {
+    return std::nullopt;
+  }
+  if (type == litert::ElementType::Int8 && q.zero_point == 0) {
+    return GeneralCacheType{kLiteRtNvidiaGeneralInt8, q.scale};
+  }
+  if (type == litert::ElementType::Int4 && q.zero_point == 0) {
+    return GeneralCacheType{kLiteRtNvidiaGeneralInt4, q.scale};
+  }
+  if (type == litert::ElementType::UInt8 && q.zero_point == 128) {
+    return GeneralCacheType{kLiteRtNvidiaGeneralUint8, q.scale};
+  }
+  return std::nullopt;
+}
+
+// A key cache [1, H, S, D] and a value cache [1, H, D, S] of one quantized
+// type.
+struct GeneralCaches {
+  int32_t type = 0;
+  float k_scale = 0.0f;
+  float v_scale = 0.0f;
+  int32_t heads = 0;
+  int32_t seq = 0;
+  int32_t depth = 0;
+};
+
+std::optional<GeneralCaches> ParseGeneralCaches(const Tensor& k,
+                                                const Tensor& v) {
+  const auto kt = ParseGeneralCacheType(k);
+  const auto vt = ParseGeneralCacheType(v);
+  const auto kd = StaticRank4Dims(k);
+  const auto vd = StaticRank4Dims(v);
+  if (!kt || !vt || !kd || !vd || kt->type != vt->type || (*kd)[0] != 1 ||
+      (*vd)[0] != 1 || (*vd)[1] != (*kd)[1] || (*vd)[2] != (*kd)[3] ||
+      (*vd)[3] != (*kd)[2] ||
+      (kt->type == kLiteRtNvidiaGeneralInt4 &&
+       ((*kd)[2] % 2 != 0 || (*kd)[3] % 2 != 0))) {
+    return std::nullopt;
+  }
+  return GeneralCaches{kt->type, kt->scale, vt->scale,
+                       (*kd)[1], (*kd)[2],  (*kd)[3]};
+}
+
+// A float input of the general forms, or an INT8 one (the plugin takes the
+// float the graph quantized and rounds it with this scale): the scale, 0 for
+// a float. nullopt for anything else.
+std::optional<float> GeneralFloatInput(const Tensor& tensor) {
+  if (IsFloatLike(tensor.ElementType()) &&
+      tensor.QTypeId() == kLiteRtQuantizationNone) {
+    return 0.0f;
+  }
+  const auto quant = ParseQuantTensor(tensor);
+  if (quant.has_value() && quant->bits == 8) {
+    return quant->scale;
+  }
+  return std::nullopt;
+}
+
+// The keys or values a step writes into quantized caches: floats, or
+// quantized values (an INT8 grid of any scale, or the cache's own grid).
+std::optional<float> GeneralUpdateInput(const Tensor& tensor,
+                                        const GeneralCaches& caches,
+                                        float cache_scale) {
+  if (const auto scale = GeneralFloatInput(tensor)) {
+    return scale;
+  }
+  const auto own = ParseGeneralCacheType(tensor);
+  if (own.has_value() && own->type == caches.type &&
+      own->scale == cache_scale) {
+    return 0.0f;  // already on the cache's grid
+  }
+  return std::nullopt;
+}
+
+// The attributes of the attention composites: scale (1), softcap or
+// logit_cap (none), and the caches' time axes, which must be 2 and 3.
+struct GeneralAttentionAttributes {
+  float scale = 1.0f;
+  float softcap = 0.0f;
+};
+
+std::optional<GeneralAttentionAttributes> ParseGeneralAttentionAttributes(
+    const Op& op) {
+  GeneralAttentionAttributes result;
+  CompositeOptions options;
+  if (options.InitFromOp(op.Get()) != kLiteRtStatusOk ||
+      !options.attributes_map.has_value()) {
+    return result;
+  }
+  const auto& map = options.attributes_map.value();
+  if ((!map["k_ts_idx"].IsNull() && map["k_ts_idx"].AsInt32() != 2) ||
+      (!map["v_ts_idx"].IsNull() && map["v_ts_idx"].AsInt32() != 3)) {
+    return std::nullopt;
+  }
+  if (!map["scale"].IsNull()) result.scale = map["scale"].AsFloat();
+  const auto softcap =
+      !map["softcap"].IsNull() ? map["softcap"] : map["logit_cap"];
+  if (!softcap.IsNull()) result.softcap = softcap.AsFloat();
+  if (!std::isfinite(result.scale) || !std::isfinite(result.softcap) ||
+      result.softcap < 0.0f) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+bool IsGeneralMask(const Tensor& mask, int32_t rows, int32_t keys) {
+  return (mask.ElementType() == litert::ElementType::Bool ||
+          (IsFloatLike(mask.ElementType()) &&
+           mask.QTypeId() == kLiteRtQuantizationNone)) &&
+         (TensorHasShape(mask, {1, 1, rows, keys}) ||
+          TensorHasShape(mask, {1, 1, 1, keys}));
+}
+
+// odml.cache_update into quantized caches in a general form: the forms
+// ParseQuantCacheUpdate and the INT8 scatter path take stay theirs. The
+// caches are inputs of the graph.
+struct GeneralCacheUpdate {
+  GeneralCaches caches;
+  int32_t tokens = 0;
+  float src_int8_scale = 0.0f;
+};
+
+std::optional<GeneralCacheUpdate> ParseGeneralCacheUpdate(const Op& op) {
+  if (!GeneralAttentionEnabled() || op.Inputs().size() != 7 ||
+      op.Outputs().size() != 2 || !op.Inputs()[3].IsSubgraphInput() ||
+      !op.Inputs()[4].IsSubgraphInput() ||
+      ParseQuantCacheUpdate(op).has_value()) {
+    return std::nullopt;
+  }
+  const auto caches = ParseGeneralCaches(op.Inputs()[3], op.Inputs()[4]);
+  const auto kd = StaticRank4Dims(op.Inputs()[0]);
+  const auto vd = StaticRank4Dims(op.Inputs()[1]);
+  if (!caches || !kd || !vd || *kd != *vd || (*kd)[0] != 1 ||
+      (*kd)[1] != caches->heads || (*kd)[2] > caches->seq ||
+      (*kd)[3] != caches->depth) {
+    return std::nullopt;
+  }
+  // Float keys and values into INT8 caches are the scatter path's.
+  if (caches->type == kLiteRtNvidiaGeneralInt8 &&
+      IsFloatLike(op.Inputs()[0].ElementType()) &&
+      IsFloatLike(op.Inputs()[1].ElementType())) {
+    return std::nullopt;
+  }
+  std::optional<float> src_scale;
+  for (int i = 0; i < 2; ++i) {
+    const float cache_scale = i == 0 ? caches->k_scale : caches->v_scale;
+    const auto scale = GeneralUpdateInput(op.Inputs()[i], *caches, cache_scale);
+    const auto out = ParseGeneralCacheType(op.Outputs()[i]);
+    auto start_type = op.Inputs()[5 + i].RankedTensorType();
+    if (!scale || (src_scale.has_value() && *src_scale != *scale) || !out ||
+        out->type != caches->type || out->scale != cache_scale ||
+        StaticRank4Dims(op.Outputs()[i]) !=
+            StaticRank4Dims(op.Inputs()[3 + i]) ||
+        !start_type ||
+        op.Inputs()[5 + i].ElementType() != litert::ElementType::Int32 ||
+        start_type->Layout().Rank() != 1 ||
+        start_type->Layout().Dimensions()[0] != 4) {
+      return std::nullopt;
+    }
+    src_scale = scale;
+  }
+  return GeneralCacheUpdate{*caches, (*kd)[2], *src_scale};
+}
+
+// Whether `tensor`, a cache an attention composite reads, is a quantized
+// cache an engine holds as the model stores it: an input of the graph, or
+// the result of an odml.cache_update the quantized attention plugin, the
+// general plugin or the INT8 scatter path writes.
+bool IsGeneralCacheSource(const Tensor& tensor) {
+  if (tensor.IsSubgraphInput()) {
+    return true;
+  }
+  const auto producer = tensor.GetDefiningOp();
+  if (!producer || producer->Code() != kLiteRtOpCodeShloComposite ||
+      CompositeOpName(*producer) != "odml.cache_update") {
+    return false;
+  }
+  if (ParseQuantCacheUpdate(*producer).has_value() ||
+      ParseGeneralCacheUpdate(*producer).has_value()) {
+    return true;
+  }
+  // The scatter path: float keys and values into INT8 caches.
+  const auto& in = producer->Inputs();
+  return in.size() == 7 && IsFloatLike(in[0].ElementType()) &&
+         IsFloatLike(in[1].ElementType()) &&
+         ParseGeneralCacheType(in[3]).has_value() &&
+         in[3].ElementType() == litert::ElementType::Int8;
+}
+
+// odml.sdpa_transposed over quantized caches in a general form, (q
+// [1, Hq, n, D] float or INT8, k_cache, v_cache, mask [1, 1, n | 1, S] bool
+// or float, params) -> float [1, Hq, n, D]. The form ParseQuantSdpa takes
+// stays its.
+struct GeneralSdpa {
+  GeneralCaches caches;
+  GeneralAttentionAttributes attributes;
+  float q_int8_scale = 0.0f;
+  int32_t group = 0;
+  int32_t tokens = 0;
+};
+
+std::optional<GeneralSdpa> ParseGeneralSdpa(const Op& op) {
+  if (!GeneralAttentionEnabled() ||
+      (op.Inputs().size() != 4 && op.Inputs().size() != 5) ||
+      op.Outputs().size() != 1 || ParseQuantSdpa(op).has_value()) {
+    return std::nullopt;
+  }
+  const auto& in = op.Inputs();
+  const auto caches = ParseGeneralCaches(in[1], in[2]);
+  const auto q_scale = GeneralFloatInput(in[0]);
+  const auto qd = StaticRank4Dims(in[0]);
+  const auto attributes = ParseGeneralAttentionAttributes(op);
+  if (!caches || !q_scale || !qd || !attributes || (*qd)[0] != 1 ||
+      (*qd)[1] % caches->heads != 0 || (*qd)[3] != caches->depth ||
+      !IsGeneralMask(in[3], (*qd)[2], caches->seq) ||
+      !IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0],
+                      {(*qd)[0], (*qd)[1], (*qd)[2], (*qd)[3]}) ||
+      !IsGeneralCacheSource(in[1]) || !IsGeneralCacheSource(in[2])) {
+    return std::nullopt;
+  }
+  GeneralSdpa result{*caches, *attributes, *q_scale, (*qd)[1] / caches->heads,
+                     (*qd)[2]};
+  LiteRtNvidiaGeneralAttentionParams p{};
+  p.kv_heads = caches->heads;
+  p.rows = result.group * result.tokens;
+  p.depth = caches->depth;
+  p.cache_len = caches->seq;
+  p.mask_rows = 1;
+  p.q = {kLiteRtNvidiaGeneralBFloat16, *q_scale};
+  p.caches = {caches->type, caches->k_scale, caches->v_scale};
+  p.scale = attributes->scale;
+  p.softcap = attributes->softcap;
+  if (!LiteRtNvidiaGeneralAttentionSupports(&p)) {
+    return std::nullopt;
+  }
+  return result;
+}
+
+// odml.fused_sdpa_cache_update over quantized ring caches in a general form,
+// (q [1, H, R, D], k_cache, v_cache, k [1, H, M, D], v [1, H, D, M], mask
+// [1, 1, M, S + M] bool or float, params int32) -> (float [1, H, R, D] and,
+// unless the composite has one output, the two caches). The caches are
+// inputs of the graph. The form ParseQuantFusedSdpa takes stays its.
+struct GeneralFusedSdpa {
+  GeneralCaches caches;
+  GeneralAttentionAttributes attributes;
+  float q_int8_scale = 0.0f;
+  float new_int8_scale = 0.0f;
+  int32_t rows = 0;
+  int32_t tokens = 0;
+  bool update_cache = true;
+};
+
+std::optional<GeneralFusedSdpa> ParseGeneralFusedSdpa(const Op& op) {
+  if (!GeneralAttentionEnabled() || op.Inputs().size() != 7 ||
+      (op.Outputs().size() != 3 && op.Outputs().size() != 1) ||
+      !op.Inputs()[1].IsSubgraphInput() || !op.Inputs()[2].IsSubgraphInput() ||
+      ParseQuantFusedSdpa(op).has_value()) {
+    return std::nullopt;
+  }
+  const auto& in = op.Inputs();
+  const auto caches = ParseGeneralCaches(in[1], in[2]);
+  const auto q_scale = GeneralFloatInput(in[0]);
+  const auto qd = StaticRank4Dims(in[0]);
+  const auto kd = StaticRank4Dims(in[3]);
+  const auto attributes = ParseGeneralAttentionAttributes(op);
+  if (!caches || !q_scale || !qd || !kd || !attributes) {
+    return std::nullopt;
+  }
+  const int32_t rows = (*qd)[2];
+  const int32_t tokens = (*kd)[2];
+  const auto k_scale = GeneralUpdateInput(in[3], *caches, caches->k_scale);
+  const auto v_scale = GeneralUpdateInput(in[4], *caches, caches->v_scale);
+  auto params_type = in[6].RankedTensorType();
+  int64_t params_count = 1;
+  if (params_type) {
+    for (int32_t d : params_type->Layout().Dimensions()) params_count *= d;
+  }
+  if ((*qd)[0] != 1 || (*qd)[1] != caches->heads || (*qd)[3] != caches->depth ||
+      tokens < 1 || rows % tokens != 0 || !k_scale || !v_scale ||
+      *k_scale != *v_scale ||
+      !TensorHasShape(in[3], {1, caches->heads, tokens, caches->depth}) ||
+      !TensorHasShape(in[4], {1, caches->heads, caches->depth, tokens}) ||
+      !IsGeneralMask(in[5], tokens, caches->seq + tokens) ||
+      !TensorHasShape(in[5], {1, 1, tokens, caches->seq + tokens}) ||
+      in[6].ElementType() != litert::ElementType::Int32 || !params_type ||
+      params_count < 2 || !IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0],
+                      {1, caches->heads, rows, caches->depth})) {
+    return std::nullopt;
+  }
+  const bool update_cache = op.Outputs().size() == 3;
+  if (update_cache) {
+    for (int i = 0; i < 2; ++i) {
+      const auto out = ParseGeneralCacheType(op.Outputs()[1 + i]);
+      if (!out || out->type != caches->type ||
+          out->scale != (i == 0 ? caches->k_scale : caches->v_scale) ||
+          StaticRank4Dims(op.Outputs()[1 + i]) != StaticRank4Dims(in[1 + i])) {
+        return std::nullopt;
+      }
+    }
+  }
+  GeneralFusedSdpa result{*caches, *attributes, *q_scale,    *k_scale,
+                          rows,    tokens,      update_cache};
+  LiteRtNvidiaGeneralAttentionParams p{};
+  p.kv_heads = caches->heads;
+  p.rows = rows;
+  p.depth = caches->depth;
+  p.cache_len = caches->seq;
+  p.new_len = tokens;
+  p.mask_rows = tokens;
+  p.q = {kLiteRtNvidiaGeneralBFloat16, *q_scale};
+  p.caches = {caches->type, caches->k_scale, caches->v_scale};
+  p.new_kv = {kLiteRtNvidiaGeneralBFloat16, *k_scale};
+  p.scale = attributes->scale;
+  p.softcap = attributes->softcap;
+  LiteRtNvidiaGeneralWriteParams w{};
+  w.heads = caches->heads;
+  w.cache_len = caches->seq;
+  w.depth = caches->depth;
+  w.tokens = tokens;
+  w.mode = kLiteRtNvidiaGeneralWriteRing;
+  w.caches = p.caches;
+  w.src = p.new_kv;
+  if (!LiteRtNvidiaGeneralAttentionSupports(&p) ||
+      (update_cache && !LiteRtNvidiaGeneralCacheWriteSupports(&w))) {
+    return std::nullopt;
+  }
+  return result;
+}
+
 // The "moe" custom op of Gemma 4 26B-A4B (the XNNPACK delegate's
 // mixture-of-experts contract): inputs x [1, n, model_dim], top_weights
 // [1, n, k], top_indices [1, n, k] int32, gate and up weights INT4
@@ -1525,7 +1893,7 @@ std::optional<QuantFusedSdpa> ParseQuantFusedSdpa(const Op& op) {
 // model_dim / 32], down weights [model_dim, experts, 1, hidden] with scales
 // [model_dim, experts, 1, hidden / 32], per_expert_scale [1, 1, 1, experts];
 // a flexbuffer map of num_experts, num_active_experts, model_dim, hidden_dim,
-// activation (gelu | gelu_tanh), weight_type (int4) and
+// activation (gelu | gelu_tanh | silu | swish), weight_type (int4) and
 // renormalized_top_weights.
 struct MoeCustomOp {
   int32_t experts = 0;
@@ -1566,6 +1934,9 @@ std::optional<MoeCustomOp> ParseMoeCustomOp(const Op& op) {
     moe.gate = 1;
   } else if (activation == "gelu") {
     moe.gate = 2;
+  } else if (activation == "silu" || activation == "swish") {
+    // Qwen's experts (the GPU delegate takes both names since b32ee661b).
+    moe.gate = 3;
   } else {
     return std::nullopt;
   }
@@ -1797,6 +2168,222 @@ std::optional<ShortConvStepOp> ParseShortConvStep(const Op& op) {
     result.has_valid_len = true;
   }
   if (!LiteRtNvidiaShortConvSupports(&result.params)) return std::nullopt;
+  return result;
+}
+
+// The element count of a tensor of static shape, or -1.
+int64_t StaticElementCount(const Tensor& tensor) {
+  auto type = tensor.RankedTensorType();
+  if (!type) return -1;
+  int64_t count = 1;
+  for (int32_t d : type->Layout().Dimensions()) {
+    if (d <= 0) return -1;
+    count *= d;
+  }
+  return count;
+}
+
+bool IsUnquantizedFloat32Or16(const Tensor& tensor) {
+  return (tensor.ElementType() == litert::ElementType::Float32 ||
+          tensor.ElementType() == litert::ElementType::Float16) &&
+         tensor.QTypeId() == kLiteRtQuantizationNone;
+}
+
+// A state the QSA indexer updates in place: a float subgraph input whose
+// updated value is a subgraph output read by nothing else (the runtime binds
+// both to one buffer, as for the linear-attention states).
+bool IsInPlaceQsaState(const Tensor& input, const Tensor& output) {
+  return input.IsSubgraphInput() && IsUnquantizedFloat32Or16(input) &&
+         output.ElementType() == input.ElementType() &&
+         output.QTypeId() == kLiteRtQuantizationNone && output.Uses().empty() &&
+         input.Uses().size() == 1;
+}
+
+// A float operand the QSA plugins take as FP32: a constant, or a runtime
+// tensor.
+bool IsQsaFloatOperand(const Tensor& tensor) {
+  return IsFloatLike(tensor.ElementType()) &&
+         tensor.QTypeId() == kLiteRtQuantizationNone &&
+         (!tensor.HasWeights() ||
+          tensor.ElementType() != litert::ElementType::BFloat16);
+}
+
+// The mask of the QSA composites: [1, 1, rows, len] bool, or float
+// (additive).
+bool IsQsaMask(const Tensor& mask, int32_t rows, int32_t len) {
+  return (mask.ElementType() == litert::ElementType::Bool ||
+          (IsFloatLike(mask.ElementType()) &&
+           mask.QTypeId() == kLiteRtQuantizationNone)) &&
+         TensorHasShape(mask, {1, 1, rows, len});
+}
+
+// The compress ratio of the QSA composites is 4 (the only one the composites
+// define); returns false for any other.
+bool QsaCompressRatioIsFour(const flexbuffers::Map& map) {
+  return map["compress_ratio"].IsNull() || map["compress_ratio"].AsInt32() == 4;
+}
+
+// odml.qsa_indexer_update, Qwen 4's sparse-attention indexer (q_idx [1, S, H,
+// D], k_idx_new [1, S, D], ring_k [1, 4, D], block_k_pool [1, B, D],
+// k_norm_weight [D], block_cos and block_sin [1, B, R], start_pos (int32, one
+// value), mask [1, 1, S, L]) -> (topk_block_indices [1, S, block_topk] int32,
+// ring_k', block_k_pool'): trtllm/qsa_indexer.h. Attributes compress_ratio
+// (4), block_topk (512), rms_norm_eps (1e-6) and scale (1). The ring and the
+// pool are in-place states (IsInPlaceQsaState).
+struct QsaIndexerOp {
+  LiteRtNvidiaQsaIndexerParams params{};
+};
+
+std::optional<QsaIndexerOp> ParseQsaIndexerUpdate(const Op& op) {
+  if (op.Inputs().size() != 9 || op.Outputs().size() != 3) {
+    return std::nullopt;
+  }
+  QsaIndexerOp result;
+  auto& p = result.params;
+  p.block_topk = 512;
+  p.rms_norm_eps = 1e-6f;
+  p.scale = 1.0f;
+  CompositeOptions options;
+  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+      options.attributes_map.has_value()) {
+    const auto& map = options.attributes_map.value();
+    if (!QsaCompressRatioIsFour(map)) return std::nullopt;
+    if (!map["block_topk"].IsNull()) p.block_topk = map["block_topk"].AsInt32();
+    if (!map["rms_norm_eps"].IsNull()) {
+      p.rms_norm_eps = map["rms_norm_eps"].AsFloat();
+    }
+    if (!map["scale"].IsNull()) p.scale = map["scale"].AsFloat();
+  }
+  const auto& in = op.Inputs();
+  auto q_type = in[0].RankedTensorType();
+  auto pool_type = in[3].RankedTensorType();
+  auto cos_type = in[5].RankedTensorType();
+  auto mask_type = in[8].RankedTensorType();
+  if (!q_type || !pool_type || !cos_type || !mask_type ||
+      q_type->Layout().Rank() != 4 || pool_type->Layout().Rank() != 3 ||
+      cos_type->Layout().Rank() != 3 || mask_type->Layout().Rank() != 4) {
+    return std::nullopt;
+  }
+  const auto q = q_type->Layout().Dimensions();
+  const int32_t rows = q[1];
+  const int32_t dim = q[3];
+  const int32_t blocks = pool_type->Layout().Dimensions()[1];
+  const int32_t rotary = cos_type->Layout().Dimensions()[2];
+  const int32_t len = mask_type->Layout().Dimensions()[3];
+  if (q[0] != 1 || in[0].HasWeights() || !IsFloatLike(in[0].ElementType()) ||
+      in[0].QTypeId() != kLiteRtQuantizationNone ||
+      in[1].ElementType() != in[0].ElementType() || in[1].HasWeights() ||
+      !TensorHasShape(in[1], {1, rows, dim}) ||
+      !TensorHasShape(in[2], {1, 4, dim}) ||
+      !TensorHasShape(in[3], {1, blocks, dim}) ||
+      in[3].ElementType() != in[2].ElementType() ||
+      !IsInPlaceQsaState(in[2], op.Outputs()[1]) ||
+      !IsInPlaceQsaState(in[3], op.Outputs()[2]) ||
+      !TensorHasShape(op.Outputs()[1], {1, 4, dim}) ||
+      !TensorHasShape(op.Outputs()[2], {1, blocks, dim}) ||
+      !TensorHasShape(in[4], {dim}) || !IsQsaFloatOperand(in[4]) ||
+      !TensorHasShape(in[5], {1, blocks, rotary}) ||
+      !TensorHasShape(in[6], {1, blocks, rotary}) ||
+      !IsQsaFloatOperand(in[5]) || !IsQsaFloatOperand(in[6]) ||
+      in[7].ElementType() != litert::ElementType::Int32 ||
+      StaticElementCount(in[7]) != 1 || !IsQsaMask(in[8], rows, len) ||
+      op.Outputs()[0].ElementType() != litert::ElementType::Int32 ||
+      !TensorHasShape(op.Outputs()[0], {1, rows, p.block_topk})) {
+    return std::nullopt;
+  }
+  p.rows = rows;
+  p.index_heads = q[2];
+  p.index_dim = dim;
+  p.rotary_dim = rotary;
+  p.max_blocks = blocks;
+  p.mask_len = len;
+  // The types the plugin sees: the activation type of q (any float), the
+  // model's state type, a bool or FP32 mask.
+  p.q_type = kLiteRtNvidiaQsaFloat32;
+  p.state_type = in[2].ElementType() == litert::ElementType::Float16
+                     ? kLiteRtNvidiaQsaFloat16
+                     : kLiteRtNvidiaQsaFloat32;
+  p.mask_type = in[8].ElementType() == litert::ElementType::Bool
+                    ? kLiteRtNvidiaQsaMaskBool
+                    : kLiteRtNvidiaQsaMaskFloat;
+  if (!LiteRtNvidiaQsaIndexerSupports(&p)) return std::nullopt;
+  return result;
+}
+
+// odml.sparse_sdpa_transposed, Qwen 4's sparse attention (query [1, Hq, S, D],
+// key_cache [1, H, L, D], value_cache [1, H, D, L], topk_block_indices
+// [1, S, block_topk] int32, mask [1, 1, S, L]) -> [1, S, Hq, D]:
+// trtllm/qsa_sparse_attention.h. Attributes compress_ratio (4), block_topk,
+// scale (1), k_ts_idx (2) and v_ts_idx (3). The caches are the results of an
+// in-place odml.cache_update or inputs of the graph.
+struct SparseSdpaOp {
+  LiteRtNvidiaQsaAttentionParams params{};
+};
+
+std::optional<SparseSdpaOp> ParseSparseSdpaTransposed(const Op& op) {
+  if (op.Inputs().size() != 5 || op.Outputs().size() != 1) {
+    return std::nullopt;
+  }
+  SparseSdpaOp result;
+  auto& p = result.params;
+  p.scale = 1.0f;
+  int32_t block_topk = 512;
+  CompositeOptions options;
+  if (options.InitFromOp(op.Get()) == kLiteRtStatusOk &&
+      options.attributes_map.has_value()) {
+    const auto& map = options.attributes_map.value();
+    if (!QsaCompressRatioIsFour(map) ||
+        (!map["k_ts_idx"].IsNull() && map["k_ts_idx"].AsInt32() != 2) ||
+        (!map["v_ts_idx"].IsNull() && map["v_ts_idx"].AsInt32() != 3)) {
+      return std::nullopt;
+    }
+    if (!map["block_topk"].IsNull()) block_topk = map["block_topk"].AsInt32();
+    if (!map["scale"].IsNull()) p.scale = map["scale"].AsFloat();
+  }
+  const auto& in = op.Inputs();
+  const auto qd = StaticRank4Dims(in[0]);
+  const auto kd = StaticRank4Dims(in[1]);
+  if (!qd || !kd || !IsFloatLike(in[0].ElementType()) ||
+      in[0].QTypeId() != kLiteRtQuantizationNone || in[0].HasWeights()) {
+    return std::nullopt;
+  }
+  const int32_t heads = (*qd)[1], rows = (*qd)[2], dim = (*qd)[3];
+  const int32_t kv_heads = (*kd)[1], len = (*kd)[2];
+  if ((*qd)[0] != 1 || (*kd)[0] != 1 || (*kd)[3] != dim ||
+      !IsFp16StoredCacheType(in[1].ElementType()) ||
+      in[1].QTypeId() != kLiteRtQuantizationNone ||
+      in[2].ElementType() != in[1].ElementType() ||
+      !TensorHasShape(in[2], {1, kv_heads, dim, len}) ||
+      in[3].ElementType() != litert::ElementType::Int32 ||
+      !TensorHasShape(in[3], {1, rows, block_topk}) ||
+      !IsQsaMask(in[4], rows, len) ||
+      !IsFloatLike(op.Outputs()[0].ElementType()) ||
+      !TensorHasShape(op.Outputs()[0], {1, rows, heads, dim})) {
+    return std::nullopt;
+  }
+  p.rows = rows;
+  p.q_heads = heads;
+  p.kv_heads = kv_heads;
+  p.head_dim = dim;
+  p.cache_len = len;
+  p.block_topk = block_topk;
+  p.q_type = kLiteRtNvidiaQsaFloat32;
+  p.cache_type = kLiteRtNvidiaQsaFloat16;
+  p.mask_type = in[4].ElementType() == litert::ElementType::Bool
+                    ? kLiteRtNvidiaQsaMaskBool
+                    : kLiteRtNvidiaQsaMaskFloat;
+  if (!LiteRtNvidiaQsaAttentionSupports(&p)) return std::nullopt;
+  // The caches are what an in-place cache update wrote, or inputs of the
+  // graph.
+  for (int i : {1, 2}) {
+    if (in[i].IsSubgraphInput()) continue;
+    const auto producer = in[i].GetDefiningOp();
+    if (!producer || producer->Code() != kLiteRtOpCodeShloComposite ||
+        CompositeOpName(*producer) != "odml.cache_update" ||
+        !DecodeCacheUpdateMode(*producer).has_value()) {
+      return std::nullopt;
+    }
+  }
   return result;
 }
 
@@ -2292,7 +2879,8 @@ Expected<bool> IsCompositeSupported(const Op& op) {
   if (name == "odml.cache_update") {
     if (PrefillCacheUpdateRingMode(op).has_value() ||
         DecodeCacheUpdateMode(op).has_value() ||
-        ParseQuantCacheUpdate(op).has_value()) {
+        ParseQuantCacheUpdate(op).has_value() ||
+        ParseGeneralCacheUpdate(op).has_value()) {
       return true;
     }
     // (update_a f32, update_b f32, _, cache_a i8, cache_b i8, start_a i32,
@@ -2344,7 +2932,7 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     return ParseSwiglu(op).has_value();
   }
   if (name == "odml.sdpa_transposed") {
-    if (ParseQuantSdpa(op).has_value()) {
+    if (ParseQuantSdpa(op).has_value() || ParseGeneralSdpa(op).has_value()) {
       return true;
     }
     if (!SdpaTransposedGroup(op).has_value()) {
@@ -2367,7 +2955,14 @@ Expected<bool> IsCompositeSupported(const Op& op) {
     return true;
   }
   if (name == "odml.fused_sdpa_cache_update") {
-    return ParseQuantFusedSdpa(op).has_value();
+    return ParseQuantFusedSdpa(op).has_value() ||
+           ParseGeneralFusedSdpa(op).has_value();
+  }
+  if (name == "odml.qsa_indexer_update") {
+    return ParseQsaIndexerUpdate(op).has_value();
+  }
+  if (name == "odml.sparse_sdpa_transposed") {
+    return ParseSparseSdpaTransposed(op).has_value();
   }
   if (name == "odml.runtime_bmm") {
     // (a, cache, positions) -> a @ dequantize(cache)^T over the full
@@ -3734,6 +4329,7 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindWindowedCacheReads(subgraph));
     LITERT_RETURN_IF_ERROR(FindInt8CacheAttentionBlocks(subgraph));
     FindPackedInt4Caches(subgraph);
+    FindGeneralCaches(subgraph);
     LITERT_RETURN_IF_ERROR(AddInputs(subgraph));
     const size_t num_ops_to_lower =
         ops.size() - (trtllm_head.has_value() ? 4 : 0);
@@ -3745,8 +4341,12 @@ class TensorRtGraphBuilder {
     LITERT_RETURN_IF_ERROR(FindMoeBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindGatedDeltaNetBlocks(subgraph));
     LITERT_RETURN_IF_ERROR(FindQuantRegions(subgraph));
+    if (megakernel_body_) {
+      LITERT_RETURN_IF_ERROR(LowerMegakernel(subgraph));
+    }
     std::vector<Op> prefill_cache_updates;
     for (size_t i = 0; i < num_ops_to_lower; ++i) {
+      if (megakernel_body_) break;
       if (ops[i].Code() == kLiteRtOpCodeShloComposite &&
           CompositeOpName(ops[i]) == "odml.cache_update" &&
           PrefillCacheUpdateRingMode(ops[i]).has_value() &&
@@ -3859,6 +4459,23 @@ class TensorRtGraphBuilder {
     result.output_names = output_names_;
     result.trtllm_head = std::move(trtllm_head);
     LITERT_ASSIGN_OR_RETURN(result.step_feed, MatchStepFeed(subgraph));
+    // The batched decode engines of a decode step (one that feeds itself),
+    // built from its network while its constants are still alive.
+    if (const int32_t max_slots = DecodeSlotsRequested();
+        max_slots >= 2 && result.step_feed.has_value() &&
+        !result.trtllm_head.has_value() && !megakernel_body_) {
+      for (int32_t slots = 2; slots <= max_slots; ++slots) {
+        auto plan = BuildSlotPlan(slots);
+        if (!plan) {
+          LITERT_LOG(LITERT_WARNING,
+                     "NVIDIA TensorRT-RTX builds no batched decode engine of "
+                     "%d slots: %s",
+                     slots, plan.Error().Message().c_str());
+          break;
+        }
+        result.slot_plans.push_back(std::move(*plan));
+      }
+    }
     result.is_stripped_plan = strip_plan;
     result.weight_holders = std::move(weight_holders_);
     // TensorRT-RTX has consumed every network constant at this point. Destroy
@@ -3898,6 +4515,40 @@ class TensorRtGraphBuilder {
     return name == key || (name.size() > suffix.size() &&
                            name.compare(name.size() - suffix.size(),
                                         suffix.size(), suffix) == 0);
+  }
+
+  // The batched decode engine of `slots` slots built from the step's network
+  // (BuildSlotDecodeNetwork), with the step's builder configuration.
+  Expected<TensorRtSlotPlanBuildData> BuildSlotPlan(int32_t slots) {
+    int32_t merged = 0;
+    LITERT_ASSIGN_OR_RETURN(
+        nvinfer1::INetworkDefinition * network_ptr,
+        BuildSlotDecodeNetwork(*builder_, *network_, slots, &merged));
+    TrtPtr<nvinfer1::INetworkDefinition> network(network_ptr);
+    TrtPtr<nvinfer1::IHostMemory> serialized(
+        builder_->buildSerializedNetwork(*network, *config_));
+    if (!serialized) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to build the batched decode engine");
+    }
+    TensorRtSlotPlanBuildData plan;
+    plan.slots = slots;
+    for (int32_t s = 0; s < slots; ++s) {
+      for (const auto& name : input_names_) {
+        plan.input_names.push_back(SlotTensorName(name, s));
+      }
+      for (const auto& name : output_names_) {
+        plan.output_names.push_back(SlotTensorName(name, s));
+      }
+    }
+    plan.engine.assign(
+        static_cast<const uint8_t*>(serialized->data()),
+        static_cast<const uint8_t*>(serialized->data()) + serialized->size());
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX built a batched decode engine of %d slots: "
+               "%d projections read once for the slots, plan_bytes=%zu",
+               slots, merged, plan.engine.size());
+    return plan;
   }
 
   // A decode step that feeds itself (TensorRtStepFeed): one token's
@@ -4313,8 +4964,13 @@ class TensorRtGraphBuilder {
       const auto& input = inputs[i];
       LITERT_ASSIGN_OR_RETURN(auto type, input.RankedTensorType());
       LITERT_ASSIGN_OR_RETURN(auto dims, ConvertDims(type));
-      LITERT_ASSIGN_OR_RETURN(auto data_type,
-                              ConvertDataType(type.ElementType()));
+      // A UINT8 cache of the general forms crosses as its bytes
+      // (FindGeneralCaches).
+      LITERT_ASSIGN_OR_RETURN(
+          auto data_type,
+          byte_caches_.count(input.Get()) != 0
+              ? Expected<nvinfer1::DataType>(nvinfer1::DataType::kINT8)
+              : ConvertDataType(type.ElementType()));
       std::string name = TensorName("input", input, i);
       // An INT4 cache of the composites over quantized caches is declared as
       // the INT8 bytes that hold it (FindPackedInt4Caches).
@@ -4426,8 +5082,11 @@ class TensorRtGraphBuilder {
       }
       if (Fp16ActivationsEnabled()) {
         LITERT_ASSIGN_OR_RETURN(auto type, output.RankedTensorType());
-        LITERT_ASSIGN_OR_RETURN(auto boundary_type,
-                                ConvertDataType(type.ElementType()));
+        LITERT_ASSIGN_OR_RETURN(
+            auto boundary_type,
+            byte_caches_.count(output.Get()) != 0
+                ? Expected<nvinfer1::DataType>(nvinfer1::DataType::kINT8)
+                : ConvertDataType(type.ElementType()));
         if (const auto in_place = in_place_outputs_.find(output.Get());
             in_place != in_place_outputs_.end() &&
             type.ElementType() == litert::ElementType::Float32 &&
@@ -7168,7 +7827,8 @@ class TensorRtGraphBuilder {
             if (use.user.Get() == op.Get()) continue;
             const bool sdpa =
                 use.user.Code() == kLiteRtOpCodeShloComposite &&
-                CompositeOpName(use.user) == "odml.sdpa_transposed" &&
+                (CompositeOpName(use.user) == "odml.sdpa_transposed" ||
+                 CompositeOpName(use.user) == "odml.sparse_sdpa_transposed") &&
                 use.user_arg_ind == 2;
             if (!sdpa &&
                 !(use.user_arg_ind == 1 && IsTransposedMatmul(use.user))) {
@@ -10984,6 +11644,205 @@ class TensorRtGraphBuilder {
     return SetQuantCacheOutput(op.Outputs()[2], layer->getOutput(2));
   }
 
+  // The caches of the general forms (ParseGeneral*): packed INT4 caches as
+  // FindPackedInt4Caches declares them, UINT8 caches as INT8 tensors of
+  // their bytes. Only the general plugin reads or writes them.
+  void FindGeneralCaches(const Subgraph& subgraph) {
+    if (!GeneralAttentionEnabled()) {
+      return;
+    }
+    const auto note = [this](const Tensor& cache, bool value) {
+      if (cache.ElementType() == litert::ElementType::Int4) {
+        packed_int4_caches_[cache.Get()] = value;
+      } else if (cache.ElementType() == litert::ElementType::UInt8) {
+        byte_caches_.insert(cache.Get());
+      }
+    };
+    for (const auto& op : subgraph.Ops()) {
+      if (op.Code() != kLiteRtOpCodeShloComposite) {
+        continue;
+      }
+      const std::string name = CompositeOpName(op);
+      if (name == "odml.cache_update" &&
+          ParseGeneralCacheUpdate(op).has_value()) {
+        for (int i = 0; i < 2; ++i) {
+          note(op.Inputs()[3 + i], i == 1);
+          note(op.Outputs()[i], i == 1);
+        }
+      } else if (name == "odml.sdpa_transposed" &&
+                 ParseGeneralSdpa(op).has_value()) {
+        for (int i = 0; i < 2; ++i) {
+          if (op.Inputs()[1 + i].IsSubgraphInput()) {
+            note(op.Inputs()[1 + i], i == 1);
+          }
+        }
+      } else if (name == "odml.fused_sdpa_cache_update" &&
+                 ParseGeneralFusedSdpa(op).has_value()) {
+        for (int i = 0; i < 2; ++i) {
+          note(op.Inputs()[1 + i], i == 1);
+          if (op.Outputs().size() == 3) note(op.Outputs()[1 + i], i == 1);
+        }
+      }
+    }
+  }
+
+  // A layer of the general attention plugin.
+  Expected<nvinfer1::IPluginV3Layer*> AddGeneralAttentionLayer(
+      const GeneralAttentionOptions& options,
+      std::vector<nvinfer1::ITensor*> inputs, const char* name) {
+    for (const auto* input : inputs) {
+      if (input == nullptr) {
+        return Error(kLiteRtStatusErrorCompilation,
+                     "A cache of a general attention composite is not in "
+                     "the network");
+      }
+    }
+    TrtPtr<nvinfer1::IPluginV3> plugin(CreateGeneralAttentionPlugin(options));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the general attention plugin");
+    }
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(*network_, inputs.data(),
+                                                     inputs.size(), *plugin);
+    if (layer == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the general attention plugin layer");
+    }
+    layer->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    return layer;
+  }
+
+  static GeneralAttentionOptions GeneralOptions(const GeneralCaches& caches,
+                                                GeneralAttentionMode mode) {
+    GeneralAttentionOptions options;
+    options.mode = mode;
+    options.cache_type = caches.type;
+    options.k_scale = caches.k_scale;
+    options.v_scale = caches.v_scale;
+    return options;
+  }
+
+  // odml.cache_update in a general form (ParseGeneralCacheUpdate).
+  Expected<void> LowerGeneralCacheUpdate(const Op& op,
+                                         const GeneralCacheUpdate& form) {
+    const auto& caches = form.caches;
+    bool keys_major = false;
+    bool values_major = false;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* keys,
+        QuantizedRowsAsFloat(op.Inputs()[0], /*columns=*/false, caches.heads,
+                             form.tokens, caches.depth, &keys_major));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* values,
+        QuantizedRowsAsFloat(op.Inputs()[1], /*columns=*/false, caches.heads,
+                             form.tokens, caches.depth, &values_major));
+    if (keys_major) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Cache update keys must be rows of heads");
+    }
+    if (values->getType() != keys->getType()) {
+      LITERT_ASSIGN_OR_RETURN(values, AddCastTensor(values, keys->getType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* start_k, GetTensor(op.Inputs()[5]));
+    LITERT_ASSIGN_OR_RETURN(auto* start_v, GetTensor(op.Inputs()[6]));
+    GeneralAttentionOptions options =
+        GeneralOptions(caches, GeneralAttentionMode::kCacheUpdate);
+    options.new_int8_scale = form.src_int8_scale;
+    options.v_token_major = values_major;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* layer,
+        AddGeneralAttentionLayer(options,
+                                 {raw_input_map_[op.Inputs()[3].Get()],
+                                  raw_input_map_[op.Inputs()[4].Get()], keys,
+                                  values, start_k, start_v},
+                                 "cuda_general_cache_update"));
+    LITERT_RETURN_IF_ERROR(
+        SetQuantCacheOutput(op.Outputs()[0], layer->getOutput(0)));
+    return SetQuantCacheOutput(op.Outputs()[1], layer->getOutput(1));
+  }
+
+  // odml.sdpa_transposed in a general form (ParseGeneralSdpa): the query
+  // heads of a KV head as its rows, head-major.
+  Expected<void> LowerGeneralSdpa(const Op& op, const GeneralSdpa& form) {
+    const auto& caches = form.caches;
+    const nvinfer1::Dims grouped{
+        4, {1, caches.heads, form.group * form.tokens, caches.depth}};
+    LITERT_ASSIGN_OR_RETURN(auto* q,
+                            QuantizedQueryAsFloat(op.Inputs()[0], grouped));
+    LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(op.Inputs()[3]));
+    GeneralAttentionOptions options =
+        GeneralOptions(caches, GeneralAttentionMode::kAttention);
+    options.q_int8_scale = form.q_int8_scale;
+    options.scale = form.attributes.scale;
+    options.softcap = form.attributes.softcap;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* layer,
+        AddGeneralAttentionLayer(options,
+                                 {q, RawInt8Cache(op.Inputs()[1].Get()),
+                                  RawInt8Cache(op.Inputs()[2].Get()), mask},
+                                 "cuda_general_attention"));
+    LITERT_ASSIGN_OR_RETURN(auto output_type,
+                            op.Outputs()[0].RankedTensorType());
+    LITERT_ASSIGN_OR_RETURN(auto output_dims, ConvertDims(output_type));
+    LITERT_ASSIGN_OR_RETURN(auto* out,
+                            ReshapeTensor(layer->getOutput(0), output_dims));
+    return SetOutputTensor(op.Outputs()[0], out);
+  }
+
+  // odml.fused_sdpa_cache_update in a general form (ParseGeneralFusedSdpa).
+  Expected<void> LowerGeneralFusedSdpa(const Op& op,
+                                       const GeneralFusedSdpa& form) {
+    const auto& caches = form.caches;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* q,
+        QuantizedQueryAsFloat(
+            op.Inputs()[0],
+            nvinfer1::Dims{4, {1, caches.heads, form.rows, caches.depth}}));
+    bool keys_major = false;
+    bool values_major = false;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* keys,
+        QuantizedRowsAsFloat(op.Inputs()[3], /*columns=*/false, caches.heads,
+                             form.tokens, caches.depth, &keys_major));
+    LITERT_ASSIGN_OR_RETURN(
+        auto* values,
+        QuantizedRowsAsFloat(op.Inputs()[4], /*columns=*/true, caches.heads,
+                             form.tokens, caches.depth, &values_major));
+    if (keys_major) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Fused attention keys must be rows of heads");
+    }
+    if (values->getType() != keys->getType()) {
+      LITERT_ASSIGN_OR_RETURN(values, AddCastTensor(values, keys->getType()));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(op.Inputs()[5]));
+    LITERT_ASSIGN_OR_RETURN(auto* params, GetTensor(op.Inputs()[6]));
+    GeneralAttentionOptions options =
+        GeneralOptions(caches, GeneralAttentionMode::kFusedAttention);
+    options.q_int8_scale = form.q_int8_scale;
+    options.new_int8_scale = form.new_int8_scale;
+    options.scale = form.attributes.scale;
+    options.softcap = form.attributes.softcap;
+    options.v_token_major = values_major;
+    options.update_cache = form.update_cache;
+    LITERT_ASSIGN_OR_RETURN(
+        auto* layer,
+        AddGeneralAttentionLayer(
+            options,
+            {q, raw_input_map_[op.Inputs()[1].Get()],
+             raw_input_map_[op.Inputs()[2].Get()], mask, keys, values, params},
+            "cuda_general_fused_attention"));
+    LITERT_RETURN_IF_ERROR(
+        SetOutputTensor(op.Outputs()[0], layer->getOutput(0)));
+    if (!form.update_cache) {
+      return {};
+    }
+    LITERT_RETURN_IF_ERROR(
+        SetQuantCacheOutput(op.Outputs()[1], layer->getOutput(1)));
+    return SetQuantCacheOutput(op.Outputs()[2], layer->getOutput(2));
+  }
+
   // odml.runtime_bmm(a, cache, positions) = a @ dequantize(cache)^T over the
   // full context (window-equivalent; see IsCompositeSupported).
   Expected<void> LowerCompositeRuntimeBmm(const Op& op) {
@@ -11713,7 +12572,7 @@ class TensorRtGraphBuilder {
   //   y = short_conv(qkv); q, k = rms_norm(slices of y); v = slice of y
   //   beta = sigmoid(b); g = A * log(1 + exp(min(a, 50)))
   //   o = gated_delta_update(q, k, v, beta, g, state)
-  //   out = rms_norm(o) * (z * sigmoid(z))
+  //   out = rms_norm(o) * (z * sigmoid(z)), or * sigmoid(z) (Qwen 4)
   // with reshapes between the shapes, and in prefill with row/head
   // transposes, row masks on every operand and the valid length. Every
   // intermediate result has a single reader within the layer; the ops past
@@ -11872,20 +12731,27 @@ class TensorRtGraphBuilder {
     }
     const Tensor gate = product.Inputs()[1 - product_uses[0].user_arg_ind];
     const auto silu = gate.GetDefiningOp();
-    if (!silu || gate.Uses().size() != 1 ||
-        silu->Code() != kLiteRtOpCodeTflMul || silu->Inputs().size() != 2 ||
-        !HasNoFusedActivation(*silu)) {
-      return std::nullopt;
-    }
+    if (!silu || gate.Uses().size() != 1) return std::nullopt;
     std::optional<Tensor> z;
-    for (int i = 0; i < 2 && !z; ++i) {
-      const auto logistic = silu->Inputs()[i].GetDefiningOp();
-      if (logistic && logistic->Code() == kLiteRtOpCodeTflLogistic &&
-          silu->Inputs()[i].Uses().size() == 1 &&
-          logistic->Inputs()[0].Get() == silu->Inputs()[1 - i].Get() &&
-          silu->Inputs()[1 - i].Uses().size() == 2) {
-        z = silu->Inputs()[1 - i];
-        members.push_back(logistic->Get());
+    if (silu->Code() == kLiteRtOpCodeTflLogistic &&
+        silu->Inputs().size() == 1 && silu->Inputs()[0].Uses().size() == 1) {
+      // Qwen 4's output gate: rms_norm(o) * sigmoid(z).
+      z = silu->Inputs()[0];
+      block.params.sigmoid_gate = 1;
+    } else {
+      if (silu->Code() != kLiteRtOpCodeTflMul || silu->Inputs().size() != 2 ||
+          !HasNoFusedActivation(*silu)) {
+        return std::nullopt;
+      }
+      for (int i = 0; i < 2 && !z; ++i) {
+        const auto logistic = silu->Inputs()[i].GetDefiningOp();
+        if (logistic && logistic->Code() == kLiteRtOpCodeTflLogistic &&
+            silu->Inputs()[i].Uses().size() == 1 &&
+            logistic->Inputs()[0].Get() == silu->Inputs()[1 - i].Get() &&
+            silu->Inputs()[1 - i].Uses().size() == 2) {
+          z = silu->Inputs()[1 - i];
+          members.push_back(logistic->Get());
+        }
       }
     }
     if (!z) return std::nullopt;
@@ -12046,6 +12912,17 @@ class TensorRtGraphBuilder {
       concat->setAxis(parts[0]->getDimensions().nbDims - 1);
       proj = concat->getOutput(0);
       p.proj_stride = at;
+      // The lowered projections carry their biases (FinishFullyConnected),
+      // which the plugin would add again: it takes zeros instead.
+      LiteRtNvidiaGatedDeltaNetParams sized = p;
+      sized.tokens = 1;
+      const size_t biases =
+          static_cast<size_t>(2 * p.key_heads + p.value_heads) * p.head_dim +
+          static_cast<size_t>(p.value_heads) * p.head_dim + 2 * p.value_heads;
+      const size_t count = LiteRtNvidiaGatedDeltaNetConstantCount(&sized);
+      if (block.constants.size() == count && count >= biases) {
+        std::fill(block.constants.end() - biases, block.constants.end(), 0.0f);
+      }
     }
     LITERT_ASSIGN_OR_RETURN(proj,
                             AddCastTensor(proj, nvinfer1::DataType::kBF16));
@@ -14489,6 +15366,202 @@ class TensorRtGraphBuilder {
     return {};
   }
 
+  // A float operand of the QSA plugins in FP32: a constant from its bytes
+  // (not through GetTensor, which rounds constants to the activation type),
+  // or a runtime tensor cast.
+  Expected<nvinfer1::ITensor*> GetQsaFp32Operand(const Tensor& tensor,
+                                                 const std::string& name) {
+    if (tensor.HasWeights()) {
+      LITERT_ASSIGN_OR_RETURN(auto type, tensor.RankedTensorType());
+      LITERT_ASSIGN_OR_RETURN(auto dims, ConvertDims(type));
+      const auto bytes = tensor.Weights().Bytes();
+      const int64_t count = StaticElementCount(tensor);
+      std::vector<float> values(count);
+      if (tensor.ElementType() == litert::ElementType::Float16) {
+        if (bytes.size() != static_cast<size_t>(count) * 2) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "QSA constant has the wrong size");
+        }
+        for (int64_t i = 0; i < count; ++i) {
+          uint16_t bits;
+          std::memcpy(&bits, bytes.data() + 2 * i, 2);
+          values[i] = HalfBitsToFloat(bits);
+        }
+      } else {
+        if (bytes.size() != static_cast<size_t>(count) * 4) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "QSA constant has the wrong size");
+        }
+        std::memcpy(values.data(), bytes.data(), bytes.size());
+      }
+      return AddFloatConstant(values, dims,
+                              name + std::to_string(tensor.TensorIndex()),
+                              nvinfer1::DataType::kFLOAT);
+    }
+    if (const auto raw = raw_input_map_.find(tensor.Get());
+        raw != raw_input_map_.end() && raw->second != nullptr &&
+        raw->second->getType() == nvinfer1::DataType::kFLOAT) {
+      return raw->second;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* value, GetTensor(tensor));
+    return AddCastTensor(value, nvinfer1::DataType::kFLOAT);
+  }
+
+  // The mask of a QSA plugin: bool as it is, a float mask in FP32.
+  Expected<nvinfer1::ITensor*> GetQsaMask(const Tensor& mask) {
+    if (mask.ElementType() == litert::ElementType::Bool) {
+      return GetTensor(mask);
+    }
+    return GetQsaFp32Operand(mask, "qsa_mask_");
+  }
+
+  // odml.qsa_indexer_update as the QSA indexer plugin (ParseQsaIndexerUpdate):
+  // the ring and the pool enter and leave the network in the model's type.
+  Expected<void> LowerCompositeQsaIndexer(const Op& op) {
+    const auto parsed = ParseQsaIndexerUpdate(op);
+    if (!parsed.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported qsa_indexer_update composite");
+    }
+    const auto& p = parsed->params;
+    const auto& in = op.Inputs();
+    LITERT_ASSIGN_OR_RETURN(auto* q, GetTensor(in[0]));
+    LITERT_ASSIGN_OR_RETURN(auto* k_new, GetTensor(in[1]));
+    if (k_new->getType() != q->getType()) {
+      LITERT_ASSIGN_OR_RETURN(k_new, AddCastTensor(k_new, q->getType()));
+    }
+    nvinfer1::ITensor* states[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; ++i) {
+      const auto raw = raw_input_map_.find(in[2 + i].Get());
+      if (raw == raw_input_map_.end() || raw->second == nullptr) {
+        return Error(kLiteRtStatusErrorUnsupported,
+                     "QSA indexer state is not a network input");
+      }
+      states[i] = raw->second;
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* norm,
+                            GetQsaFp32Operand(in[4], "qsa_k_norm_weight_"));
+    LITERT_ASSIGN_OR_RETURN(auto* cos, GetQsaFp32Operand(in[5], "qsa_cos_"));
+    LITERT_ASSIGN_OR_RETURN(auto* sin, GetQsaFp32Operand(in[6], "qsa_sin_"));
+    LITERT_ASSIGN_OR_RETURN(auto* start_pos, GetTensor(in[7]));
+    LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[8]));
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateQsaIndexerPlugin(p.block_topk, p.rms_norm_eps, p.scale));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the QSA indexer plugin");
+    }
+    nvinfer1::ITensor* inputs[] = {q,   k_new, states[0], states[1], norm,
+                                   cos, sin,   start_pos, mask};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs, std::size(inputs), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr ||
+        layer->getOutput(1) == nullptr || layer->getOutput(2) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the QSA indexer plugin layer");
+    }
+    const std::string name =
+        "cuda_qsa_indexer_" + std::to_string(in[3].TensorIndex());
+    layer->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    for (int o = 0; o < 3; ++o) {
+      layer->getOutput(o)->setName(
+          KeepName(UniqueName(name + "_" + std::to_string(o))));
+    }
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX QSA indexer: %d rows, %d heads of %d, %d "
+               "blocks, top %d",
+               p.rows, p.index_heads, p.index_dim, p.max_blocks, p.block_topk);
+    // The states leave the network in the model's type, unrounded.
+    for (int o = 1; o < 3; ++o) {
+      raw_output_map_[op.Outputs()[o].Get()] = layer->getOutput(o);
+    }
+    for (int o = 0; o < 3; ++o) {
+      LITERT_RETURN_IF_ERROR(
+          SetOutputTensor(op.Outputs()[o], layer->getOutput(o)));
+    }
+    return {};
+  }
+
+  // odml.sparse_sdpa_transposed as the QSA attention plugin
+  // (ParseSparseSdpaTransposed), over the caches as this network holds them:
+  // the in-place updates' results (FP16, the value cache as rows when only
+  // attention reads it) or the graph's cache inputs.
+  Expected<void> LowerCompositeSparseSdpa(const Op& op) {
+    const auto parsed = ParseSparseSdpaTransposed(op);
+    if (!parsed.has_value()) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "Unsupported sparse_sdpa_transposed composite");
+    }
+    const auto& p = parsed->params;
+    const auto& in = op.Inputs();
+    LITERT_ASSIGN_OR_RETURN(auto* q, GetTensor(in[0]));
+    nvinfer1::ITensor* caches[2] = {nullptr, nullptr};
+    for (int i = 0; i < 2; ++i) {
+      const Tensor cache = in[1 + i];
+      if (cache.IsSubgraphInput()) {
+        const auto raw = raw_input_map_.find(cache.Get());
+        if (raw == raw_input_map_.end() || raw->second == nullptr) {
+          return Error(kLiteRtStatusErrorUnsupported,
+                       "QSA attention cache is not a network input");
+        }
+        caches[i] = raw->second;
+      } else {
+        LITERT_ASSIGN_OR_RETURN(caches[i], GetTensor(cache));
+      }
+    }
+    if (caches[0]->getType() != nvinfer1::DataType::kHALF &&
+        caches[0]->getType() != nvinfer1::DataType::kFLOAT) {
+      return Error(kLiteRtStatusErrorUnsupported,
+                   "QSA attention caches must be FP16 or FP32");
+    }
+    if (caches[1]->getType() != caches[0]->getType()) {
+      LITERT_ASSIGN_OR_RETURN(caches[1],
+                              AddCastTensor(caches[1], caches[0]->getType()));
+    }
+    // The value cache: rows [1, H, L, D] when held transposed, else the
+    // model's columns [1, H, D, L] (through any view of them).
+    const bool rows = transposed_caches_.count(in[2].Get()) != 0;
+    nvinfer1::Dims value_dims{};
+    value_dims.nbDims = 4;
+    value_dims.d[0] = 1;
+    value_dims.d[1] = p.kv_heads;
+    value_dims.d[2] = rows ? p.cache_len : p.head_dim;
+    value_dims.d[3] = rows ? p.head_dim : p.cache_len;
+    const nvinfer1::Dims held = caches[1]->getDimensions();
+    bool same = held.nbDims == 4;
+    for (int d = 0; same && d < 4; ++d) same = held.d[d] == value_dims.d[d];
+    if (!same) {
+      LITERT_ASSIGN_OR_RETURN(caches[1], ReshapeTensor(caches[1], value_dims));
+    }
+    LITERT_ASSIGN_OR_RETURN(auto* topk, GetTensor(in[3]));
+    LITERT_ASSIGN_OR_RETURN(auto* mask, GetQsaMask(in[4]));
+    TrtPtr<nvinfer1::IPluginV3> plugin(
+        CreateQsaAttentionPlugin(p.scale, /*value_columns=*/!rows));
+    if (!plugin) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to create the QSA attention plugin");
+    }
+    nvinfer1::ITensor* inputs[] = {q, caches[0], caches[1], topk, mask};
+    auto* layer = tensorrt_rtx_1_5_0_99::AddPluginV3(
+        *network_, inputs, std::size(inputs), *plugin);
+    if (layer == nullptr || layer->getOutput(0) == nullptr) {
+      return Error(kLiteRtStatusErrorCompilation,
+                   "Failed to add the QSA attention plugin layer");
+    }
+    const std::string name =
+        "cuda_qsa_attention_" + std::to_string(in[1].TensorIndex());
+    layer->setName(KeepName(UniqueName(name)));
+    layer->getOutput(0)->setName(KeepName(UniqueName(name)));
+    owned_plugins_.push_back(std::move(plugin));
+    LITERT_LOG(LITERT_INFO,
+               "NVIDIA TensorRT-RTX QSA attention: %d rows, %d heads on %d of "
+               "%d, %d keys, top %d blocks, values as %s",
+               p.rows, p.q_heads, p.kv_heads, p.head_dim, p.cache_len,
+               p.block_topk, rows ? "rows" : "columns");
+    return SetOutputTensor(op.Outputs()[0], layer->getOutput(0));
+  }
+
   Expected<void> LowerComposite(const Op& op) {
     const std::string name = CompositeOpName(op);
     if (name == "odml.rms_norm") {
@@ -14507,20 +15580,35 @@ class TensorRtGraphBuilder {
       if (const auto form = ParseQuantCacheUpdate(op); form.has_value()) {
         return LowerQuantCacheUpdate(op, *form);
       }
+      if (const auto form = ParseGeneralCacheUpdate(op); form.has_value()) {
+        return LowerGeneralCacheUpdate(op, *form);
+      }
       return LowerCompositeCacheUpdate(op);
     }
     if (name == "odml.sdpa_transposed") {
       if (const auto form = ParseQuantSdpa(op); form.has_value()) {
         return LowerQuantSdpa(op, *form);
       }
+      if (const auto form = ParseGeneralSdpa(op); form.has_value()) {
+        return LowerGeneralSdpa(op, *form);
+      }
     }
     if (name == "odml.fused_sdpa_cache_update") {
       if (const auto form = ParseQuantFusedSdpa(op); form.has_value()) {
         return LowerQuantFusedSdpa(op, *form);
       }
+      if (const auto form = ParseGeneralFusedSdpa(op); form.has_value()) {
+        return LowerGeneralFusedSdpa(op, *form);
+      }
     }
     if (name == "odml.runtime_bmm") {
       return LowerCompositeRuntimeBmm(op);
+    }
+    if (name == "odml.qsa_indexer_update") {
+      return LowerCompositeQsaIndexer(op);
+    }
+    if (name == "odml.sparse_sdpa_transposed") {
+      return LowerCompositeSparseSdpa(op);
     }
     return Error(kLiteRtStatusErrorUnsupported,
                  "Unsupported composite op during lowering");
@@ -14734,6 +15822,9 @@ class TensorRtGraphBuilder {
   // The INT4 caches the engine declares as their INT8 bytes
   // (FindPackedInt4Caches); true for a value cache.
   std::unordered_map<LiteRtTensor, bool> packed_int4_caches_;
+  // UINT8 caches of the general forms, declared as INT8 tensors of their
+  // bytes (FindGeneralCaches).
+  std::unordered_set<LiteRtTensor> byte_caches_;
   std::vector<std::string> input_names_;
   std::vector<std::string> output_names_;
   int next_name_id_ = 0;
@@ -14810,6 +15901,10 @@ class TensorRtGraphBuilder {
   std::vector<QuantGlue> quant_glues_;
   std::vector<QuantQkvRope> quant_qkv_ropes_;
   std::vector<QuantHead> quant_heads_;
+
+  // Experimental, inert unless LITERT_NVIDIA_MEGAKERNEL is set: the decode
+  // megakernel's lowering, as members of this builder.
+#include "litert/vendors/nvidia/experimental/megakernel/megakernel_lowering.inc"
 };
 
 }  // namespace
@@ -14962,6 +16057,17 @@ Expected<TensorRtBuildResult> BuildTensorRtEngine(
   }();
   memory_profiler.Log("graph_builder_destroyed");
   return result;
+}
+
+// Experimental (experimental/megakernel/megakernel_lowering.h).
+Expected<TensorRtBuildResult> BuildMegakernelEngine(
+    const Subgraph& subgraph,
+    absl::Span<const std::string> read_only_value_cache_inputs,
+    TensorRtWeightStoreBuilder* weight_store,
+    absl::Span<const std::string> shared_cache_inputs) {
+  TensorRtGraphBuilder builder;
+  return builder.BuildMegakernel(subgraph, read_only_value_cache_inputs,
+                                 weight_store, shared_cache_inputs);
 }
 
 }  // namespace litert::nvidia
