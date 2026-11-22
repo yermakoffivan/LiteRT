@@ -36,6 +36,7 @@
 namespace litert::compiler {
 
 class Op;
+class Subgraph;
 class Tensor;
 
 class Weights {
@@ -237,9 +238,34 @@ class Tensor {
   struct TensorUse;
   std::vector<TensorUse> Uses() const;
 
+  Expected<Subgraph> GetSubgraph() const;
+
   bool IsSubgraphInput() const {
     auto def_op = DefiningOp();
     return !HasWeights() && !def_op.has_value();
+  }
+
+  bool IsSubgraphOutput() const {
+    if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_tensor_subgraph) ||
+        tensor_ == nullptr) {
+      return false;
+    }
+    LiteRtSubgraph subgraph = nullptr;
+    internal::AssertOk(ctx_->get_tensor_subgraph, tensor_, &subgraph);
+    if (subgraph == nullptr || !ctx_->get_num_subgraph_outputs ||
+        !ctx_->get_subgraph_output) {
+      return false;
+    }
+    LiteRtParamIndex num_outputs = 0;
+    internal::AssertOk(ctx_->get_num_subgraph_outputs, subgraph, &num_outputs);
+    for (LiteRtParamIndex i = 0; i < num_outputs; ++i) {
+      LiteRtTensor output = nullptr;
+      internal::AssertOk(ctx_->get_subgraph_output, subgraph, i, &output);
+      if (output == tensor_) {
+        return true;
+      }
+    }
+    return false;
   }
 
   uint32_t TensorIndex() const {
@@ -466,10 +492,29 @@ class Subgraph {
     return ops;
   }
 
+  bool operator==(const Subgraph& other) const {
+    return subgraph_ == other.subgraph_;
+  }
+  bool operator!=(const Subgraph& other) const {
+    return subgraph_ != other.subgraph_;
+  }
+
  private:
   const LiteRtCompilerContext* ctx_;
   LiteRtSubgraph subgraph_;
 };
+
+inline Expected<Subgraph> Tensor::GetSubgraph() const {
+  if (!LITERT_ABI_HAS_API(ctx_, /*req_major=*/1, get_tensor_subgraph)) {
+    return Unexpected(kLiteRtStatusErrorWrongVersion);
+  }
+  LiteRtSubgraph subgraph = nullptr;
+  LITERT_RETURN_IF_ERROR(ctx_->get_tensor_subgraph(tensor_, &subgraph));
+  if (subgraph == nullptr) {
+    return Unexpected(kLiteRtStatusErrorNotFound);
+  }
+  return Subgraph(ctx_, subgraph);
+}
 
 class Model {
  public:
